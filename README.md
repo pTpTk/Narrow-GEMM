@@ -1,73 +1,86 @@
-# Persistent narrow GEMM: BM64 and BM32
+# Persistent narrow GEMM: BM64, BM32 and bidirectional scheduling
 
-Standalone comparison for `(M,N,K) = (64,4096,8192)`, BF16 inputs and FP32
-accumulation/output. A is stored `[M][K]`, B weights are stored `[N][K]`, and
-the result is `C = A * B^T`, stored `[M][N]`.
+BF16 inputs, FP32 accumulation/output, with M=64. Default sweeps compare
+`(64,1024,1024)`, `(64,2048,2048)` and `(64,4096,4096)`. The original
+`(64,4096,8192)` problem remains available. A is stored `[M][K]`, B weights
+are `[N][K]`, and the result is `C = A * B^T`, stored `[M][N]`.
 
 | Kernel | Entry | Logical BM | Behavior |
 | --- | --- | --- | --- |
 | 0 | cuBLAS | — | Correctness reference and timed comparison |
-| 7 | [07_persistent.cuh](kernels/07_persistent.cuh) | 64 | Unmodified copy of the original persistent baseline |
+| 7 | [07_persistent.cuh](kernels/07_persistent.cuh) | 64 | Original persistent baseline |
 | 8 | [08_persistent_bm32.cuh](kernels/08_persistent_bm32.cuh) | 32 | Two M jobs per N tile and split; retains `m64` WGMMA |
+| 9 | [09_persistent_bm32_workspace.cuh](kernels/09_persistent_bm32_workspace.cuh) | 32 | BM32 workspace: even workers traverse forwards, odd workers backwards |
 
-The new folder contains its own headers, benchmark, Makefile and sweep script;
-it can be copied to another machine without the original `Narrow-GEMM` folder.
-Kernel 8 here is the BM32 experiment; its numbering is local to this folder.
+The folder is self-contained and can be copied to another machine. Kernel
+numbering is local to this folder. `--kernel all` runs 7, 8 and 9; sweeps also
+include all three by default.
 
 ## Build and compare
 
 Use a Hopper H100/H200 (including MIG), CUDA Toolkit 12.6 or newer, cuBLAS,
-and a compatible driver. The build explicitly targets `sm_90a`.
+and a compatible driver. The explicit build target is `sm_90a`.
 
 ```bash
 cd Narrow-GEMM-BM32
 make
-../build-bm32/narrow_gemm --kernel all --bn 64 --split 4
-../build-bm32/narrow_gemm --kernel 8 --bn 64 --split 2 --stages 4 --batch-k 1
+../build-bm32/narrow_gemm_64x1024x1024 --kernel all --bn 64 --split 4
+../build-bm32/narrow_gemm_64x2048x2048 --kernel 9 --bn 64 --split 2 --stages 4 --batch-k 1
+../build-bm32/narrow_gemm_64x4096x4096 --kernel 9 --bn 64 --split 4
 ```
 
-`make NVCC=/path/to/cuda/bin/nvcc OUT_DIR=/path/to/build` overrides the compiler
-and output directory. `NVCCFLAGS=-Xptxas=-v` prints register/spill usage.
-The explicit `-gencode=arch=compute_90a,code=sm_90a` target avoids generic
-Hopper PTX passes, which cannot assemble WGMMA.
+`make` builds separate binaries for each requested problem size, retaining
+compile-time specialization of all kernels, tensor-map strides and output
+indexing. It also builds `narrow_gemm` for the original `(64,4096,8192)` size.
+`make NVCC=/path/to/nvcc OUT_DIR=/path/to/build` overrides compiler/output
+location. `NVCCFLAGS=-Xptxas=-v` prints register/spill usage. The build uses
+`-gencode=arch=compute_90a,code=sm_90a` to avoid generic Hopper PTX passes,
+which cannot assemble WGMMA.
 
 ## Sweep on the target machine
 
-The original parameter sweep workflow is retained, with independent controls
-for every persistent-kernel parameter. Every measured case includes a local
-cuBLAS baseline and full-output correctness checks. Progress and actual device
-occupancy/worker counts go to stderr; one comparison table goes to stdout.
+Every measured case includes a local cuBLAS baseline and full-output
+correctness checks. Progress and actual device occupancy/worker counts go to
+stderr; one comparison table goes to stdout. CSV includes `m,n,k` and the
+complete tuning configuration. The table groups rows by problem size.
 
 ```bash
-# Default: 36 cases across both kernels, BN and split-K.
+# Default: 135 legal configurations across three sizes and kernels 7,8,9.
 python3 scripts/sweep.py --csv ../bm32-results.csv 2> ../bm32-run.log
 
-# 576 cases: also sweep slots, K batching and worker caps.
+# 2,304 cases: also sweep slots, K batching and worker caps.
 python3 scripts/sweep.py --profile tuning --csv ../bm32-tuning.csv \
   2> ../bm32-tuning.log
 
-# Inspect all commands without CUDA or a compiled binary.
+# Preview commands without CUDA or compiled binaries.
 python3 scripts/sweep.py --profile tuning --dry-run
 
-# Sweep selected values; comma-separated lists form a Cartesian product.
-python3 scripts/sweep.py --kernels 7,8 --bns 32,64,128 --splits 1,2,4,8 \
-  --stages 2,4 --batch-k 1,2 --workers-per-sm 0,1,2,4 \
-  --iterations 50 --samples 9 --csv ../bm32-custom.csv 2> ../bm32-custom.log
+# Only kernel 9, at two problem sizes.
+python3 scripts/sweep.py --kernels 9 --sizes 64x1024x1024,64x4096x4096 \
+  --bns 32,64,128 --splits 1,2,4,8 --stages 2,4 --batch-k 1,2 \
+  --workers-per-sm 0,1,2,4 --csv ../workspace-results.csv
 
-# Select a binary built somewhere else.
-python3 scripts/sweep.py --binary /path/to/build/narrow_gemm \
-  --profile h200-mig --csv ../bm32-mig.csv 2> ../bm32-mig.log
+# Original shape, or a binary family built somewhere else.
+python3 scripts/sweep.py --sizes 64x4096x8192 --kernels 7,8,9
+python3 scripts/sweep.py --binary /path/to/build/narrow_gemm --profile h200-mig
 ```
 
+`--binary` is the binary family's base path: for a requested shape the sweep
+selects the sibling `narrow_gemm_MxNxK`. The original shape uses the base
+`narrow_gemm` itself. An explicit suffixed binary also works when `--sizes`
+selects its single matching shape. Every CSV row is checked against the
+requested dimensions to catch a stale or incorrectly named binary.
+
 `make sweep SWEEP_FLAGS='--profile tuning --csv ../bm32-tuning.csv'` uses the
-Makefile's `OUT_DIR` automatically. The script's default binary is
+Makefile's `OUT_DIR` automatically. The script's default binary family is
 `../build-bm32/narrow_gemm` relative to this project, independent of shell cwd.
 
 | Parameter | Supported values |
 | --- | --- |
-| `--kernels` | `0,7,8` (default `7,8`) |
+| `--sizes` | Comma-separated `64x1024x1024,64x2048x2048,64x4096x4096` (default); also `64x4096x8192` |
+| `--kernels` | `0,7,8,9` (default `7,8,9`) |
 | `--bns` / `--bn` | `32,64,128` |
-| `--splits` / `--split` | `1,2,4,8,16,32` |
+| `--splits` / `--split` | `1,2,4,8,16,32`, filtered for whole K groups |
 | `--stages` | `2,4` |
 | `--batch-k` | `1,2` (64-wide K atoms per group) |
 | `--workers-per-sm` | `0,1,2,4`; zero uses occupancy, others cap it |
@@ -76,43 +89,54 @@ Makefile's `OUT_DIR` automatically. The script's default binary is
 | `--iterations`, `--samples`, `--warmup` | Default `20`, `5`, `3` |
 | `--format` | `table` (default), `csv` |
 
-Profile defaults (individual list flags override their dimension):
+Profile defaults; individual list flags override their dimension. Counts
+include all three default shapes and kernels, after filtering illegal splits.
 
 | Profile | BN | Splits | Stages | Batch K | CTA/SM cap | Cases |
 | --- | --- | --- | --- | --- | --- | --- |
-| `full` (default) | 32,64,128 | 1,2,4,8,16,32 | 2 | 2 | auto | 36 |
-| `tuning` | 32,64,128 | 1,2,4,8,16,32 | 2,4 | 1,2 | auto,1,2,4 | 576 |
-| `h200-mig` | 64,128 | 1,2,4 | 2,4 | 1,2 | auto,1,2 | 144 |
+| `full` (default) | 32,64,128 | 1,2,4,8,16,32 | 2 | 2 | auto | 135 |
+| `tuning` | 32,64,128 | 1,2,4,8,16,32 | 2,4 | 1,2 | auto,1,2,4 | 2,304 |
+| `h200-mig` | 64,128 | 1,2,4 | 2,4 | 1,2 | auto,1,2 | 648 |
 
-CSV includes BM and the complete tuning configuration, timing, useful TFLOP/s,
-speedup and skip status. `--csv PATH` writes each completed case immediately,
-including its cuBLAS row, and flushes the file. Existing files are overwritten.
-`--format csv` selects CSV on stdout. Unsupported resource configurations are
-recorded as skipped; correctness/CUDA failures stop the sweep and preserve
-completed results. Explicit skipped benchmark invocations return 77.
+A configuration requires `K % (split * 64 * batch_k) == 0`. For example,
+K=1024 and batch-k=2 supports splits through 8. The sweep omits invalid
+combinations; a manually requested invalid benchmark configuration reports
+`SKIP` and returns 77. An entirely empty sweep plan is an error.
 
-The CSV/table CTA/SM field is the **requested cap**. Actual residency and worker
-grid are logged per case; occupancy can clamp caps or produce duplicate grids.
-All timings include the split-K reduction when needed. Setup and correctness
-checks are untimed. Repeated addresses may remain in cache; timings do not
-promise cold HBM traffic. No configuration is a measured optimum yet.
+`--csv PATH` writes and flushes each completed case immediately, including its
+cuBLAS row. Existing files are overwritten. `--format csv` selects CSV on
+stdout. Unsupported resource configurations are recorded as skipped;
+correctness/CUDA failures stop the sweep and preserve completed results.
 
-## BM32 tradeoff
+The CTA/SM field is the requested cap. Actual residency and worker grid are
+logged per case. All timings include required split-K reduction; setup and
+correctness checks are untimed. Repeated addresses can remain in cache.
+No configuration is a measured optimum yet.
 
-The full GEMM still has M=64. The new kernel splits it into M=0..31 and
-M=32..63 jobs, doubling the job count and B weight-tile requests. The weight
-tile is used once for each M half; there is no shared-memory handoff between
-those jobs. Cache hits may reduce additional HBM traffic.
+## BM32 and bidirectional scheduling
 
-WGMMA still executes `m64nBNk16` with all 128 consumer threads. Each TMA A box
-has 32 rows; its shared-memory allocation has 64 rows, with the upper half
-zeroed once per CTA. Only the two warps owning rows 0..31 store results. The
-remaining arithmetic and accumulator capacity are intentionally wasted.
-Physical A storage remains the same size as the baseline, so BM32 does not
-automatically improve shared-memory residency. See [TUTORIAL.md](TUTORIAL.md)
-for the indexing and synchronization details.
+BM32 splits M=64 into two jobs, doubling job count and B weight-tile requests.
+Each weight tile is requested once for each M half; there is no shared-memory
+handoff between the jobs. Cache hits may reduce additional HBM traffic.
+
+All 128 consumer threads execute `m64nBNk16`. TMA loads 32 A rows into physical
+64-row shared storage, whose upper half is zero padding. Two warps store the
+32 useful rows. The remaining arithmetic and accumulator capacity are
+intentionally wasted; physical shared-memory requirements match the baseline.
+
+Kernel 9 reverses the job order for odd workers. Each worker retains its own
+residue class modulo the worker count, ensuring exactly one visit to every
+job even when the job count is not divisible by the worker count. Both
+producer and consumer use the same [schedule](include/job_schedule.h).
+See [TUTORIAL.md](TUTORIAL.md) for indexing and synchronization details.
 
 ## Validation
 
-See [docs/VALIDATION.md](docs/VALIDATION.md) for checks actually performed and
-GPU correctness/sanitizer commands to run on the target machine.
+```bash
+python3 scripts/check_schedules.py
+python3 scripts/test_sweep.py
+```
+
+These are CPU checks; the scheduling check uses a C++17 compiler. See
+[docs/VALIDATION.md](docs/VALIDATION.md) for completed compile checks and GPU
+correctness/sanitizer commands to run on the target machine.

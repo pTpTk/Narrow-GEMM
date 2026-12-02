@@ -20,8 +20,9 @@ struct Options {
 };
 
 void usage() {
-  std::puts("Fixed BF16 GEMM: (M,N,K)=(64,4096,8192); FP32 output\n"
-      "  --kernel all|0|7|8          0=cuBLAS; 7=BM64 baseline; 8=BM32\n"
+  std::printf("Shape-specialized BF16 GEMM: (M,N,K)=(%d,%d,%d); FP32 output\n", M, N, K);
+  std::puts(
+      "  --kernel all|0|7|8|9        0=cuBLAS; 7=BM64; 8=BM32; 9=workspace\n"
       "  --bn 32|64|128             default 64\n"
       "  --split 1|2|4|8|16|32      uniform K partitions (default 4)\n"
       "  --stages 2|4                   buffered TMA slots (default 2)\n"
@@ -61,8 +62,8 @@ Options parse(int argc, char** argv) {
     else if (key == "--workers-per-sm") o.workers_per_sm = integer();
     else throw std::runtime_error("unknown option: " + key);
   }
-  if (o.kernel != "all" && o.kernel != "0" && o.kernel != "7" && o.kernel != "8")
-    throw std::runtime_error("kernel must be all, 0, 7, or 8");
+  if (o.kernel != "all" && o.kernel != "0" && o.kernel != "7" && o.kernel != "8" && o.kernel != "9")
+    throw std::runtime_error("kernel must be all, 0, 7, 8, or 9");
   if (o.stages != 2 && o.stages != 4)
     throw std::runtime_error("stages must be 2 or 4");
   if (o.batch_k != 1 && o.batch_k != 2)
@@ -181,7 +182,7 @@ Timing measure(const Launch& run, cudaStream_t stream, const Options& o) {
 }
 
 void print_row(int kernel, const Options& o, Timing t, double baseline, bool skipped = false) {
-  const int bm = kernel == 0 ? 0 : kernel == 7 ? BM : PersistentBM32;
+  const int bm = kernel == 0 ? 0 : persistent_tile_m(kernel);
   const int bn = kernel == 0 ? 0 : o.bn, split = kernel == 0 ? 1 : o.split;
   const int tile_k = kernel == 0 ? 0 : HopperBK * o.batch_k;
   const int stages = kernel == 0 ? 0 : o.stages;
@@ -189,10 +190,10 @@ void print_row(int kernel, const Options& o, Timing t, double baseline, bool ski
   // Report useful GEMM FLOPs, excluding intentionally discarded m64 rows.
   const double tflops = (2. * M * N * K) / (t.median_us * 1.e6);
   if (o.format == "csv") {
-    std::printf("%d,%d,%d,%d,%s,%.6f,%.6f,%.6f,%.6f,%d,%d,%d,%s,%s\n",
+    std::printf("%d,%d,%d,%d,%s,%.6f,%.6f,%.6f,%.6f,%d,%d,%d,%s,%s,%d,%d,%d\n",
         kernel, bm, bn, split, o.timing.c_str(), t.median_us, t.min_us, tflops,
         baseline / t.median_us, tile_k, stages, workers, skipped ? "skipped" : "ok",
-        kernel == 0 ? "direct" : "uniform");
+        kernel == 0 ? "direct" : "uniform", M, N, K);
   } else {
     const std::string worker_label = kernel == 0 ? "-" : workers ? std::to_string(workers) : "auto";
     if (skipped) {
@@ -248,7 +249,7 @@ int main(int argc, char** argv) try {
 
   std::vector<int> kernels;
   if (o.kernel == "all") {
-    kernels = {7, 8};
+    kernels = {7, 8, 9};
   } else if (o.kernel != "0") kernels.push_back(std::stoi(o.kernel));
   for (int kernel : kernels) {
     Launch run;
@@ -299,11 +300,13 @@ int main(int argc, char** argv) try {
   // Emit the complete table after all correctness/setup diagnostics, including
   // when stdout and stderr share a terminal or are redirected into one log.
   if (o.format == "csv")
-    std::puts("kernel,bm,bn,split,timing,median_us,min_us,tflops,speedup_vs_cublas,tile_k,stages,workers_per_sm,status,decomposition");
-  else
+    std::puts("kernel,bm,bn,split,timing,median_us,min_us,tflops,speedup_vs_cublas,tile_k,stages,workers_per_sm,status,decomposition,m,n,k");
+  else {
+    std::printf("GEMM (M,N,K)=(%d,%d,%d)\n", M, N, K);
     std::printf("%-6s  %4s  %4s  %5s  %-6s  %6s  %6s  %6s  %12s  %12s  %12s  %12s\n",
         "Kernel", "BM", "BN", "Split", "Timing", "K tile", "Stages", "CTA/SM",
         "Median us", "Min us", "TFLOP/s", "Speedup");
+  }
   for (const Result& result : results)
     print_row(result.kernel, o, result.timing, base.median_us, result.skipped);
   return o.kernel != "all" && results.back().skipped ? 77 : 0;

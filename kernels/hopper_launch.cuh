@@ -1,15 +1,23 @@
 #pragma once
 #include "07_persistent.cuh"
 #include "08_persistent_bm32.cuh"
+#include "09_persistent_bm32_workspace.cuh"
 #include "split_k_reduce.cuh"
 #include <algorithm>
 
 namespace narrow {
 
+inline int persistent_tile_m(int kernel) {
+  if (kernel == 7) return BM;
+  if (kernel == 8) return PersistentBM32;
+  if (kernel == 9) return PersistentBM32Workspace;
+  throw UnsupportedConfiguration("persistent kernel must be 7, 8, or 9");
+}
+
 template <int BN, int Stages, int BatchK>
 inline Launch prepare_persistent_variant(int kernel, CUtensorMap map_a, CUtensorMap map_b,
     float* c, float* partial, int split, int workers_per_sm, cudaStream_t stream) {
-  const int tile_m = kernel == 7 ? BM : PersistentBM32;
+  const int tile_m = persistent_tile_m(kernel);
   float* target = split == 1 ? c : partial;
   int device = 0;
   cudaDeviceProp properties{};
@@ -18,8 +26,10 @@ inline Launch prepare_persistent_variant(int kernel, CUtensorMap map_a, CUtensor
   constexpr size_t bytes = sizeof(HopperStorage<BN, Stages, BatchK>);
   if (bytes > size_t(properties.sharedMemPerBlockOptin))
     throw UnsupportedConfiguration("shared-memory requirement exceeds this device's per-CTA limit");
-  const int resident = kernel == 7 ? configure_tma_persistent<BN, Stages, BatchK>()
-                                   : configure_tma_persistent_bm32<BN, Stages, BatchK>();
+  int resident = 0;
+  if (kernel == 7) resident = configure_tma_persistent<BN, Stages, BatchK>();
+  else if (kernel == 8) resident = configure_tma_persistent_bm32<BN, Stages, BatchK>();
+  else resident = configure_tma_persistent_bm32_workspace<BN, Stages, BatchK>();
   const int cap = workers_per_sm ? std::min(workers_per_sm, resident) : resident;
   if (cap < 1) throw UnsupportedConfiguration("no resident CTA for this configuration");
   const int jobs = (M / tile_m) * (N / BN) * split;
@@ -31,8 +41,10 @@ inline Launch prepare_persistent_variant(int kernel, CUtensorMap map_a, CUtensor
   return [=] {
     if (kernel == 7)
       launch_tma_persistent<BN, Stages, BatchK>(map_a, map_b, target, split, workers, stream);
-    else
+    else if (kernel == 8)
       launch_tma_persistent_bm32<BN, Stages, BatchK>(map_a, map_b, target, split, workers, stream);
+    else
+      launch_tma_persistent_bm32_workspace<BN, Stages, BatchK>(map_a, map_b, target, split, workers, stream);
     if (split > 1) launch_reduce(partial, c, split, stream);
   };
 }
@@ -40,7 +52,10 @@ inline Launch prepare_persistent_variant(int kernel, CUtensorMap map_a, CUtensor
 template <int BN>
 inline Launch prepare_persistent(int kernel, const bf16* a, const bf16* b, float* c,
     float* partial, int split, int stages, int batch_k, int workers_per_sm, cudaStream_t stream) {
-  const CUtensorMap map_a = encode_tensor_map(a, M, kernel == 7 ? BM : PersistentBM32);
+  if (split < 1 || (batch_k != 1 && batch_k != 2) || K % split != 0 ||
+      K / split < HopperBK * batch_k || (K / split) % (HopperBK * batch_k) != 0)
+    throw UnsupportedConfiguration("each split must contain whole 64*batch-k groups");
+  const CUtensorMap map_a = encode_tensor_map(a, M, persistent_tile_m(kernel));
   const CUtensorMap map_b = encode_tensor_map(b, N, BN);
   if (stages == 2 && batch_k == 1)
     return prepare_persistent_variant<BN, 2, 1>(kernel, map_a, map_b, c, partial, split, workers_per_sm, stream);

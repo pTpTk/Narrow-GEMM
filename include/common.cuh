@@ -10,9 +10,16 @@
 
 namespace narrow {
 
-// Fixed problem: B is physically [N][K]. BM=64 is the physical WGMMA
+// Shape-specialized problem: B is physically [N][K]. BM=64 is the physical WGMMA
 // operand height; the BM32 variant schedules 32 useful rows per job.
-constexpr int M = 64, N = 4096, K = 8192;
+#ifndef NARROW_N
+#define NARROW_N 4096
+#endif
+#ifndef NARROW_K
+#define NARROW_K 8192
+#endif
+constexpr int M = 64, N = NARROW_N, K = NARROW_K;
+static_assert(N > 0 && N % 128 == 0 && K > 0 && K % 64 == 0);
 #ifndef NARROW_WARP_BK
 #define NARROW_WARP_BK 64
 #endif

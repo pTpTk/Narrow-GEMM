@@ -2,10 +2,14 @@
 """CPU models of tile/store coverage and the persistent TMA ring, not GPU tests."""
 from collections import Counter
 from itertools import product
+import os
+from pathlib import Path
 import random
+import subprocess
+import tempfile
 
 
-M, N, K = 64, 4096, 8192
+M = 64
 
 
 def check_stores(bm, bn):
@@ -22,10 +26,10 @@ def check_stores(bm, bn):
     assert writes == Counter(product(range(bm), range(bn)))
 
 
-def check_jobs(bm, bn, split):
-    mtiles, ntiles = M // bm, N // bn
+def check_jobs(bm, bn, split, n):
+    mtiles, ntiles = M // bm, n // bn
     jobs = mtiles * ntiles * split
-    expected = set(product(range(split), range(0, M, bm), range(0, N, bn)))
+    expected = set(product(range(split), range(0, M, bm), range(0, n, bn)))
     weights = Counter()
     coordinates = []
     for job in range(jobs):
@@ -44,9 +48,10 @@ def check_jobs(bm, bn, split):
 
 def check_ring(stages, steps, seed):
     # Randomly interleave producer issues, out-of-order TMA completions and
-    # consumer group completion. Keep ticks across three job boundaries.
+    # consumer group completion. Keep ticks across five job boundaries, even
+    # when each job contains only one group and the ring has four slots.
     rng = random.Random(seed)
-    total = 3 * steps
+    total = 5 * steps
     issued = consumed = 0
     slots = [None] * stages
     full_phase, empty_phase = [0] * stages, [0] * stages
@@ -101,19 +106,29 @@ def check_padding(stages, batch_k):
 
 
 def main():
+    root = Path(__file__).resolve().parents[1]
+    with tempfile.TemporaryDirectory(prefix="bm32-job-schedule-") as temporary:
+        binary = str(Path(temporary) / "check")
+        subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-I" + str(root / "include"),
+                        str(root / "scripts/check_job_schedule.cpp"), "-o", binary], check=True)
+        subprocess.run([binary], check=True)
+    decompositions = 0
     for bm, bn in product((32, 64), (32, 64, 128)):
         check_stores(bm, bn)
-        for split in (1, 2, 4, 8, 16, 32):
-            check_jobs(bm, bn, split)
+        for n, split in product((1024, 2048, 4096), (1, 2, 4, 8, 16, 32)):
+            check_jobs(bm, bn, split, n)
+            decompositions += 1
     ring_cases = 0
     for stages, batch_k in product((2, 4), (1, 2)):
         check_padding(stages, batch_k)
-        for split in (1, 2, 4, 8, 16, 32):
-            steps = K // split // (64 * batch_k)
+        for k, split in product((1024, 2048, 4096, 8192), (1, 2, 4, 8, 16, 32)):
+            if k % (split * 64 * batch_k):
+                continue
+            steps = k // split // (64 * batch_k)
             for seed in range(20):
                 check_ring(stages, steps, seed)
                 ring_cases += 1
-    print(f"PASS: store ownership, 36 job decompositions, padding/swizzle and {ring_cases} randomized ring models")
+    print(f"PASS: store ownership, {decompositions} job decompositions, padding/swizzle and {ring_cases} randomized ring models")
     print("CPU models only: run the benchmark and compute-sanitizer on a Hopper GPU.")
 
 
