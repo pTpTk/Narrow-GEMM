@@ -33,3 +33,4 @@ help:
 	@echo 'Kernel 7: original BM=64 baseline. Kernel 8: BM=32, physical m64 WGMMA.'
 	@echo 'Kernel 9: BM32 workspace with alternating forward/backward workers.'
 	@echo 'Builds shape binaries for 64x1024x1024, 64x2048x2048, 64x4096x4096, plus the original 64x4096x8192.'
+	@echo 'Benchmark and sweep default to cold-cache timing; pass --cache warm for a warm-cache comparison.'

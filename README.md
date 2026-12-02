@@ -41,8 +41,8 @@ which cannot assemble WGMMA.
 
 Every measured case includes a local cuBLAS baseline and full-output
 correctness checks. Progress and actual device occupancy/worker counts go to
-stderr; one comparison table goes to stdout. CSV includes `m,n,k` and the
-complete tuning configuration. The table groups rows by problem size.
+stderr; one comparison table goes to stdout. CSV includes `m,n,k`, the cache
+policy and the complete tuning configuration. The table groups rows by problem size.
 
 ```bash
 # Default: 135 legal configurations across three sizes and kernels 7,8,9.
@@ -54,6 +54,9 @@ python3 scripts/sweep.py --profile tuning --csv ../bm32-tuning.csv \
 
 # Preview commands without CUDA or compiled binaries.
 python3 scripts/sweep.py --profile tuning --dry-run
+
+# Warm-cache comparison (the default is now cold).
+python3 scripts/sweep.py --cache warm --csv ../bm32-warm.csv
 
 # Only kernel 9, at two problem sizes.
 python3 scripts/sweep.py --kernels 9 --sizes 64x1024x1024,64x4096x4096 \
@@ -85,6 +88,7 @@ Makefile's `OUT_DIR` automatically. The script's default binary family is
 | `--batch-k` | `1,2` (64-wide K atoms per group) |
 | `--workers-per-sm` | `0,1,2,4`; zero uses occupancy, others cap it |
 | `--timing` | `graph` (default), `events` |
+| `--cache` | `cold` (default): evict before each GEMM; `warm`: reuse cache across GEMMs |
 | `--pattern` | `random` (default), `ones`, `alternating` |
 | `--iterations`, `--samples`, `--warmup` | Default `20`, `5`, `3` |
 | `--format` | `table` (default), `csv` |
@@ -110,8 +114,29 @@ correctness/CUDA failures stop the sweep and preserve completed results.
 
 The CTA/SM field is the requested cap. Actual residency and worker grid are
 logged per case. All timings include required split-K reduction; setup and
-correctness checks are untimed. Repeated addresses can remain in cache.
-No configuration is a measured optimum yet.
+correctness checks are untimed. No configuration is a measured optimum yet.
+
+## Cold-cache timing
+
+Both the benchmark and sweep default to `--cache cold`. Before every GEMM,
+including warmups and each iteration inside a graph replay, a separate kernel
+reads an eviction buffer sized to four times the device-reported L2 capacity
+(at least 32 MiB). The buffer is allocated and initialized once, outside timing.
+The same policy is applied to cuBLAS and every custom kernel.
+
+Each timed interval is `evict -> start event -> complete GEMM -> stop event`.
+The flush is outside the interval; required split-K reduction remains inside.
+Graph mode captures an eviction and explicit timestamp nodes for every GEMM,
+so later GEMMs in the same replay also start after eviction. Sample times are
+means of these per-GEMM intervals; the table reports their median and minimum.
+
+Eviction occurs between complete GEMMs. Reuse of a weight tile within one
+GEMM, including between the two M halves, remains part of the experiment.
+This is an eviction-based cold-cache benchmark; profiler DRAM counters can
+verify the actual miss behavior on the target GPU. `--cache warm` disables
+eviction. CSV rows and tables identify the policy, and stderr records buffer
+size and timing policy. Earlier results collected before this change used
+warm repeated-address timing.
 
 ## BM32 and bidirectional scheduling
 

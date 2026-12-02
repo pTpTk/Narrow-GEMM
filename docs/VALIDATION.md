@@ -14,14 +14,19 @@ Checks completed on 2026-12-02:
   `compute_90a` / `sm_90a` target for `(64,1024,1024)`, `(64,2048,2048)`,
   `(64,4096,4096)` and the original `(64,4096,8192)`. Each shape assembles 12
   configurations per kernel (`BN=32/64/128`, `Stages=2/4`, `BatchK=1/2`) for
-  kernels 7/8/9, plus reduction: 148 entries total, with no warnings or spills.
+  kernels 7/8/9, plus reduction and the cache-eviction kernel: 152 entries total,
+  with no warnings or spills.
 - Passed CPU store ownership, 108 M/N/split decompositions, padding/swizzle
   checks, and 1,760 randomized asynchronous-ring models. These include
   one-group jobs with four-slot rings, with ticks preserved across jobs.
-- Passed eight integration tests in `scripts/test_sweep.py`, using synthetic
+- Passed ten integration tests in `scripts/test_sweep.py`, using synthetic
   executables: profile plans, all requested shapes and kernel 9, whole-K-group
   filtering, CSV/table output, wrong-binary-size rejection, original-size
-  compatibility, skip handling and preservation of completed results.
+  compatibility, skip handling, preservation of completed results and cache
+  policy forwarding/validation. The production timing helper was tested
+  against a CPU CUDA model with 100-us evictions and 5-us GEMMs: graph/event
+  modes evict before every cold-cache invocation, exclude all eviction time
+  and include reduction time. Warm mode performs no evictions.
 - Exercised the real Makefile and Slurm script with a synthetic compiler,
   benchmark and `srun`: verified all four binary targets and their shape
   definitions, a successful multi-size batch, partial-result sweep failure
@@ -30,7 +35,10 @@ Checks completed on 2026-12-02:
 The environment has no NVIDIA GPU and no complete cuBLAS runtime installation.
 Executable linking, GPU correctness, sanitizer checks and performance have
 **not** been validated here. Compile and CPU checks do not establish GPU
-runtime correctness or speedup.
+runtime correctness or speedup. Cold-cache behavior on real hardware,
+including graph timestamp nodes and eviction effectiveness, also needs GPU
+validation. The default is now cold-cache timing for both cuBLAS and custom
+kernels; use `--cache warm` for a warm-cache comparison.
 
 ## Checks to run on the target machine
 

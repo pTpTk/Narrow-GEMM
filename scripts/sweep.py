@@ -66,13 +66,14 @@ def command(args, case):
             "--split", str(split), "--stages", str(stages), "--batch-k", str(batch_k),
             "--workers-per-sm", str(workers), "--iterations", str(args.iterations),
             "--samples", str(args.samples), "--warmup", str(args.warmup),
-            "--timing", args.timing, "--pattern", args.pattern, "--format", "csv"]
+            "--timing", args.timing, "--cache", args.cache,
+            "--pattern", args.pattern, "--format", "csv"]
 
 
 def print_table(measurements, timing):
     if not measurements:
         return
-    headers = ("MxNxK", "Kernel", "BM", "BN", "Split", "K tile", "Stages", "CTA/SM",
+    headers = ("MxNxK", "Kernel", "Cache", "BM", "BN", "Split", "K tile", "Stages", "CTA/SM",
                "Median us", "Min us", "TFLOP/s", "cuBLAS us", "Speedup", "Status")
     rows = []
     for row, baseline in sorted(measurements, key=lambda item: tuple(
@@ -81,7 +82,7 @@ def print_table(measurements, timing):
         workers = row["workers_per_sm"] if int(row["workers_per_sm"]) else "auto"
         skipped = row["status"] == "skipped"
         rows.append((size_name(tuple(int(row[key]) for key in ("m", "n", "k"))),
-                     f"{kernel} {STAGE_NAMES[kernel]}", row["bm"], row["bn"], row["split"],
+                     f"{kernel} {STAGE_NAMES[kernel]}", row["cache"], row["bm"], row["bn"], row["split"],
                      row["tile_k"], row["stages"], "-" if kernel == 0 else workers,
                      "SKIP" if skipped else f"{float(row['median_us']):.3f}",
                      "-" if skipped else f"{float(row['min_us']):.3f}",
@@ -100,7 +101,7 @@ def print_table(measurements, timing):
         print(line(row))
 
 
-def read_result(result, case, expected_fields):
+def read_result(result, case, expected_fields, expected_cache):
     reader = csv.DictReader(result.stdout.splitlines())
     if not reader.fieldnames or (expected_fields is not None and expected_fields != reader.fieldnames):
         raise ValueError("benchmark CSV header is missing or changed between cases")
@@ -108,6 +109,8 @@ def read_result(result, case, expected_fields):
     size, kernel, bn, split, stages, batch_k, workers = case
     if any(tuple(int(row[key]) for key in ("m", "n", "k")) != size for row in rows):
         raise ValueError("benchmark binary has a different compiled problem size")
+    if any(row["cache"] != expected_cache for row in rows):
+        raise ValueError("benchmark reported a different cache policy")
     baseline = next(row for row in rows if row["kernel"] == "0")
     measured = next(row for row in rows if row["kernel"] == str(kernel))
     baseline_us = float(baseline["median_us"])
@@ -147,6 +150,8 @@ def main():
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--timing", choices=("graph", "events"), default="graph")
+    parser.add_argument("--cache", choices=("cold", "warm"), default="cold",
+                        help="cold: evict L2 before every timed GEMM, with eviction outside timing (default)")
     parser.add_argument("--pattern", choices=("random", "ones", "alternating"), default="random")
     parser.add_argument("--format", choices=("table", "csv"), default="table")
     parser.add_argument("--csv", type=Path, help="save full-precision records, flushed after each completed case")
@@ -159,7 +164,7 @@ def main():
     configs = list(dict.fromkeys((case[0], 0, 64, 1, 2, 2, 0) if case[1] == 0 else case for case in configs))
     if not configs:
         parser.error("no legal configurations: K must be divisible by split*64*batch-k")
-    print(f"{len(configs)} legal cases; profile={args.profile}; pattern={args.pattern}; "
+    print(f"{len(configs)} legal cases; profile={args.profile}; pattern={args.pattern}; cache={args.cache}; "
           f"sizes={','.join(map(size_name, args.sizes))}", file=sys.stderr, flush=True)
     if args.dry_run:
         for case in configs:
@@ -180,7 +185,7 @@ def main():
             result = subprocess.run(command(args, case), check=False, text=True, stdout=subprocess.PIPE)
             if result.returncode not in (0, 77):
                 raise subprocess.CalledProcessError(result.returncode, result.args)
-            rows, fields, measured, baseline_us = read_result(result, case, fields)
+            rows, fields, measured, baseline_us = read_result(result, case, fields, args.cache)
             records.extend(rows)
             measurements.append((measured, baseline_us))
             if csv_stream:

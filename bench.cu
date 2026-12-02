@@ -1,5 +1,7 @@
 #include "common.cuh"
 #include "reference.cuh"
+#include "cache_flush.cuh"
+#include "benchmark_timing.h"
 #include "kernels/hopper_launch.cuh"
 
 #include <algorithm>
@@ -14,7 +16,7 @@
 using namespace narrow;
 
 struct Options {
-  std::string kernel = "all", timing = "graph", pattern = "random", format = "table";
+  std::string kernel = "all", timing = "graph", pattern = "random", format = "table", cache = "cold";
   int bn = 64, split = 4, iterations = 20, samples = 5, warmup = 3;
   int stages = 2, batch_k = 2, workers_per_sm = 0;
 };
@@ -29,6 +31,7 @@ void usage() {
       "  --batch-k 1|2              64-wide K atoms per WGMMA group (default 2)\n"
       "  --workers-per-sm 0|1|2|4    persistent CTA cap; 0=occupancy (default)\n"
       "  --timing graph|events      default graph; both include reduction\n"
+      "  --cache cold|warm          cold: evict before every GEMM (default); flush is untimed\n"
       "  --format table|csv         aligned table by default\n"
       "  --pattern random|ones|alternating   BF16 input (default random)\n"
       "  --iterations INT --samples INT --warmup INT\n"
@@ -52,6 +55,7 @@ Options parse(int argc, char** argv) {
     else if (key == "--timing") o.timing = value;
     else if (key == "--pattern") o.pattern = value;
     else if (key == "--format") o.format = value;
+    else if (key == "--cache") o.cache = value;
     else if (key == "--bn") o.bn = integer();
     else if (key == "--split") o.split = integer();
     else if (key == "--iterations") o.iterations = integer();
@@ -76,6 +80,8 @@ Options parse(int argc, char** argv) {
     throw std::runtime_error("split must be a power of two from 1 to 32");
   if (o.timing != "graph" && o.timing != "events")
     throw std::runtime_error("timing must be graph or events");
+  if (o.cache != "cold" && o.cache != "warm")
+    throw std::runtime_error("cache must be cold or warm");
   if (o.format != "table" && o.format != "csv")
     throw std::runtime_error("format must be table or csv");
   if (o.pattern != "random" && o.pattern != "ones" && o.pattern != "alternating")
@@ -139,48 +145,6 @@ void verify(const std::vector<float>& actual, const std::vector<float>& referenc
                kernel, ElementsC, worst_abs, worst_scaled);
 }
 
-struct Timing { double median_us, min_us; };
-
-Timing measure(const Launch& run, cudaStream_t stream, const Options& o) {
-  // Allocations, descriptor encoding, plan initialization and capture are untimed.
-  for (int i = 0; i < o.warmup; ++i) run();
-  CUDA_CHECK(cudaGetLastError());
-  CUDA_CHECK(cudaStreamSynchronize(stream));
-  cudaGraph_t graph = nullptr;
-  cudaGraphExec_t executable = nullptr;
-  if (o.timing == "graph") {
-    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-    for (int i = 0; i < o.iterations; ++i) run();
-    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
-    CUDA_CHECK(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
-    // Upload / first replay overhead must not enter the measurements.
-    CUDA_CHECK(cudaGraphLaunch(executable, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-  }
-  cudaEvent_t start, stop;
-  CUDA_CHECK(cudaEventCreate(&start));
-  CUDA_CHECK(cudaEventCreate(&stop));
-  std::vector<double> times;
-  for (int s = 0; s < o.samples; ++s) {
-    CUDA_CHECK(cudaEventRecord(start, stream));
-    if (executable) CUDA_CHECK(cudaGraphLaunch(executable, stream));
-    else for (int i = 0; i < o.iterations; ++i) run();
-    CUDA_CHECK(cudaEventRecord(stop, stream));
-    CUDA_CHECK(cudaEventSynchronize(stop));
-    float ms = 0.f;
-    CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    times.push_back(ms * 1000. / o.iterations);
-  }
-  CUDA_CHECK(cudaGetLastError());
-  CUDA_CHECK(cudaEventDestroy(start));
-  CUDA_CHECK(cudaEventDestroy(stop));
-  if (executable) CUDA_CHECK(cudaGraphExecDestroy(executable));
-  if (graph) CUDA_CHECK(cudaGraphDestroy(graph));
-  std::sort(times.begin(), times.end());
-  const size_t middle = times.size() / 2;
-  return {(times[(times.size() - 1) / 2] + times[middle]) / 2., times.front()};
-}
-
 void print_row(int kernel, const Options& o, Timing t, double baseline, bool skipped = false) {
   const int bm = kernel == 0 ? 0 : persistent_tile_m(kernel);
   const int bn = kernel == 0 ? 0 : o.bn, split = kernel == 0 ? 1 : o.split;
@@ -190,10 +154,10 @@ void print_row(int kernel, const Options& o, Timing t, double baseline, bool ski
   // Report useful GEMM FLOPs, excluding intentionally discarded m64 rows.
   const double tflops = (2. * M * N * K) / (t.median_us * 1.e6);
   if (o.format == "csv") {
-    std::printf("%d,%d,%d,%d,%s,%.6f,%.6f,%.6f,%.6f,%d,%d,%d,%s,%s,%d,%d,%d\n",
+    std::printf("%d,%d,%d,%d,%s,%.6f,%.6f,%.6f,%.6f,%d,%d,%d,%s,%s,%d,%d,%d,%s\n",
         kernel, bm, bn, split, o.timing.c_str(), t.median_us, t.min_us, tflops,
         baseline / t.median_us, tile_k, stages, workers, skipped ? "skipped" : "ok",
-        kernel == 0 ? "direct" : "uniform", M, N, K);
+        kernel == 0 ? "direct" : "uniform", M, N, K, o.cache.c_str());
   } else {
     const std::string worker_label = kernel == 0 ? "-" : workers ? std::to_string(workers) : "auto";
     if (skipped) {
@@ -220,12 +184,15 @@ int main(int argc, char** argv) try {
   CUDA_CHECK(cudaDriverGetVersion(&driver));
   std::fprintf(stderr, "GPU=%s SMs=%d L2=%d CUDA_runtime=%d driver=%d\n"
       "M=%d N=%d K=%d A=row B=column C=row BF16->FP32 pattern=%s timing=%s\n"
-      "iterations=%d samples=%d warmup=%d seed=2026 cache=steady-state-same-addresses\n",
+      "iterations=%d samples=%d warmup=%d seed=2026 cache=%s eviction=%s flush-timing=excluded\n",
       prop.name, prop.multiProcessorCount, prop.l2CacheSize, runtime, driver,
-      M, N, K, o.pattern.c_str(), o.timing.c_str(), o.iterations, o.samples, o.warmup);
+      M, N, K, o.pattern.c_str(), o.timing.c_str(), o.iterations, o.samples, o.warmup, o.cache.c_str(),
+      o.cache == "cold" ? "before-each-GEMM" : "none");
 
   cudaStream_t stream;
   CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  BenchmarkCacheFlush cache(o.cache == "cold", size_t(prop.l2CacheSize), prop.multiProcessorCount, stream);
+  std::fprintf(stderr, "cache_flush_bytes=%zu\n", cache.bytes());
   cublasHandle_t handle;
   BLAS_CHECK(cublasCreate(&handle));
   BLAS_CHECK(cublasSetStream(handle, stream));
@@ -243,7 +210,7 @@ int main(int argc, char** argv) try {
   CUDA_CHECK(cudaMemcpyAsync(reference.data(), ref.data, ElementsC * sizeof(float), cudaMemcpyDeviceToHost, stream));
   CUDA_CHECK(cudaStreamSynchronize(stream));
   verify_reference(ha, hb, reference);
-  const Timing base = measure(baseline, stream, o);
+  const Timing base = measure(baseline, stream, o, cache);
   struct Result { int kernel; Timing timing; bool skipped = false; };
   std::vector<Result> results{{0, base}};
 
@@ -278,7 +245,7 @@ int main(int argc, char** argv) try {
     CUDA_CHECK(cudaMemcpyAsync(actual.data(), c.data, ElementsC * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     verify(actual, reference, kernel);
-    const Timing t = measure(run, stream, o);
+    const Timing t = measure(run, stream, o, cache);
     // Verify again after repeated replays: catches state that was not reset.
     CUDA_CHECK(cudaMemcpyAsync(actual.data(), c.data, ElementsC * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -300,9 +267,9 @@ int main(int argc, char** argv) try {
   // Emit the complete table after all correctness/setup diagnostics, including
   // when stdout and stderr share a terminal or are redirected into one log.
   if (o.format == "csv")
-    std::puts("kernel,bm,bn,split,timing,median_us,min_us,tflops,speedup_vs_cublas,tile_k,stages,workers_per_sm,status,decomposition,m,n,k");
+    std::puts("kernel,bm,bn,split,timing,median_us,min_us,tflops,speedup_vs_cublas,tile_k,stages,workers_per_sm,status,decomposition,m,n,k,cache");
   else {
-    std::printf("GEMM (M,N,K)=(%d,%d,%d)\n", M, N, K);
+    std::printf("GEMM (M,N,K)=(%d,%d,%d); cache=%s; eviction excluded from timing\n", M, N, K, o.cache.c_str());
     std::printf("%-6s  %4s  %4s  %5s  %-6s  %6s  %6s  %6s  %12s  %12s  %12s  %12s\n",
         "Kernel", "BM", "BN", "Split", "Timing", "K tile", "Stages", "CTA/SM",
         "Median us", "Min us", "TFLOP/s", "Speedup");
